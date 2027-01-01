@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Universal Translator (Beta)</title>
+  <style>
+    :root{--bg:#f7f6f2;--surface:#fff;--text:#1f1f1b;--muted:#6e6c66;--primary:#01696f;--border:#d8d5cf;--live:#a13544}
+    @media(prefers-color-scheme:dark){:root{--bg:#171614;--surface:#1f1e1c;--text:#e4e3e0;--muted:#9a9993;--primary:#4f98a3;--border:#393836;--live:#dd6974}}
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100dvh;font-family:Inter,system-ui,Arial,sans-serif;background:var(--bg);color:var(--text);line-height:1.5;display:flex;justify-content:center}
+    main{width:100%;max-width:640px;padding:24px 16px 40px;display:flex;flex-direction:column;gap:16px}
+    header{display:flex;align-items:center;justify-content:space-between}
+    h1{font-size:1.25rem;margin:0}
+    .beta{font-size:.75rem;border:1px solid var(--border);border-radius:999px;padding:2px 10px;color:var(--muted)}
+    .card{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:20px}
+    #talk{width:100%;border:none;border-radius:999px;padding:18px;font:inherit;font-size:1.1rem;font-weight:600;background:var(--primary);color:#fff;cursor:pointer}
+    #talk.live{background:var(--live)}
+    #talk:disabled{opacity:.6}
+    #status{color:var(--muted);font-size:.9rem;margin:12px 0 0;text-align:center;min-height:1.4em}
+    h2{font-size:.75rem;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:0 0 8px}
+    #out{font-size:1.5rem;line-height:1.35;min-height:6rem;margin:0;white-space:pre-wrap}
+    #src{color:var(--muted);min-height:3rem;margin:0;white-space:pre-wrap}
+    .row{display:flex;gap:8px;align-items:center;justify-content:space-between}
+    button.small{background:none;border:1px solid var(--border);color:var(--text);border-radius:999px;padding:8px 14px;font:inherit;cursor:pointer}
+    small{color:var(--muted)}
+    #inapp{display:none;background:var(--surface);border:1px solid var(--live);border-radius:16px;padding:16px}
+    #inapp button{margin-top:8px}
+  </style>
+</head>
+<body>
+  <main>
+    <div id="inapp">
+      <strong>Open in your browser for the microphone.</strong>
+      <p style="margin:6px 0 0">Facebook and Instagram's built-in browser often blocks the mic. Tap the <b>...</b> menu and choose <b>Open in external browser</b> (Safari/Chrome), or copy the link. Then add it to your home screen.</p>
+      <button class="small" id="copy">Copy link</button>
+    </div>
+    <header><h1>Universal Translator</h1><span class="beta">BETA</span></header>
+    <div class="card">
+      <button id="talk">Start listening</button>
+      <p id="status">Translates any spoken language into <b id="mylang">your language</b>. No setup.</p>
+    </div>
+    <div class="card">
+      <div class="row"><h2>Translation</h2><button class="small" id="mute" hidden>Mute voice</button></div>
+      <p id="out" aria-live="polite">Translated words will appear here.</p>
+    </div>
+    <div class="card">
+      <h2>Heard</h2>
+      <p id="src" aria-live="polite"></p>
+    </div>
+    <p id="fb" hidden style="margin:0"><a href="/free-local-fallback.html" style="color:var(--primary);font-weight:600">Not working or out of credit? Try free mode (slower, runs on your device).</a></p>
+    <small>Tip: use headphones so the translated voice isn't picked up by the microphone again.</small>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    if (/Instagram|FBAN|FBAV/i.test(navigator.userAgent)) $('inapp').style.display = 'block';
+    $('copy').onclick = () => navigator.clipboard.writeText(location.href).then(() => { $('copy').textContent = 'Copied'; }).catch(() => {});
+
+    const params = new URLSearchParams(location.search);
+    const myLang = (params.get('to') || navigator.language || 'en').split('-')[0].toLowerCase();
+    let names;
+    try { names = new Intl.DisplayNames([navigator.language || 'en'], { type: 'language' }); }
+    catch { names = null; }
+    $('mylang').textContent = (names && names.of(myLang)) || myLang;
+
+    let deviceId = crypto.randomUUID();
+    let pc, dc, mic, player, running = false;
+    let outText = '', srcText = '';
+    const MAX_SECONDS = 180;
+    let timerId = null, endsAt = 0;
+
+    function startTimer() {
+      endsAt = Date.now() + MAX_SECONDS * 1000;
+      clearInterval(timerId);
+      timerId = setInterval(() => {
+        const left = Math.max(0, Math.round((endsAt - Date.now()) / 1000));
+        setStatus('Listening. Time left ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0'));
+        if (left === 0) {
+          stop(true);
+          setStatus("Time's up (3-minute limit keeps this free). Tap Start listening to continue.");
+        }
+      }, 500);
+    }
+
+    const setStatus = (t) => { $('status').textContent = t; };
+
+    async function start() {
+      $('talk').disabled = true;
+      setStatus('Connecting...');
+      const r = await fetch('/api/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ language: myLang, deviceId })
+      });
+      const s = await r.json();
+      if (!r.ok || !s.value) throw new Error(s.error?.message || s.error || 'Could not start.');
+      if (s.fellBack) $('mylang').textContent = 'English (' + myLang + ' is not available yet)';
+
+      mic = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      pc = new RTCPeerConnection();
+      pc.addTrack(mic.getAudioTracks()[0], mic);
+
+      player = new Audio();
+      player.autoplay = true;
+      pc.ontrack = ({ streams }) => { player.srcObject = streams[0]; };
+
+      dc = pc.createDataChannel('oai-events');
+      dc.onmessage = ({ data }) => {
+        const e = JSON.parse(data);
+        if (e.type === 'session.output_transcript.delta') {
+          outText += e.delta;
+          $('out').textContent = outText.slice(-600);
+        } else if (e.type === 'session.input_transcript.delta') {
+          srcText += e.delta;
+          $('src').textContent = srcText.slice(-400);
+        } else if (e.type === 'error') {
+          setStatus('Error: ' + (e.error?.message || e.error?.code || 'unknown'));
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        if (['failed', 'disconnected', 'closed'].includes(pc.connectionState) && running) {
+          setStatus('Connection lost. Tap to restart.');
+          stop(true);
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      const sdp = await fetch('https://api.openai.com/v1/realtime/translations/calls', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + s.value, 'Content-Type': 'application/sdp' },
+        body: offer.sdp
+      });
+      if (!sdp.ok) throw new Error(await sdp.text());
+      await pc.setRemoteDescription({ type: 'answer', sdp: await sdp.text() });
+
+      running = true;
+      startTimer();
+      $('talk').textContent = 'Stop';
+      $('talk').classList.add('live');
+      $('talk').disabled = false;
+      $('mute').hidden = false;
+      setStatus('Listening. Any language near this device will be translated.');
+    }
+
+    function stop(keepText) {
+      running = false;
+      clearInterval(timerId);
+      try { dc && dc.close(); pc && pc.close(); } catch {}
+      mic && mic.getTracks().forEach((t) => t.stop());
+      pc = dc = mic = null;
+      $('talk').textContent = 'Start listening';
+      $('talk').classList.remove('live');
+      $('talk').disabled = false;
+      $('mute').hidden = true;
+      if (!keepText) setStatus('Stopped.');
+    }
+
+    $('talk').onclick = () => {
+      if (running) return stop();
+      outText = srcText = '';
+      $('out').textContent = 'Listening...';
+      $('src').textContent = '';
+      start().catch((e) => {
+        setStatus('Problem: ' + e.message);
+        $('fb').hidden = false;
+        stop(true);
+      });
+    };
+    $('mute').onclick = () => {
+      if (!player) return;
+      player.muted = !player.muted;
+      $('mute').textContent = player.muted ? 'Unmute voice' : 'Mute voice';
+    };
+  </script>
+</body>
+</html>
